@@ -35,7 +35,8 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../XAPI/parallel_hashmap/)
 
 set(SOURCES main.cpp 
             ServerEngine.cpp
-            HPPackServer.cpp)
+            HPPackServer.cpp
+            AuthzClient.cpp)
 add_executable(${XServer_Version} ${SOURCES})
 
-target_link_libraries(${XServer_Version} pthread hpsocket4c yaml-cpp sqlite3)                      
+target_link_libraries(${XServer_Version} pthread hpsocket4c yaml-cpp sqlite3 curl)

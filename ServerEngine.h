@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <memory>
+#include "AuthzClient.hpp"
 #include "HPPackServer.h"
 #include "YMLConfig.hpp"
 #include "UserDBManager.hpp"
@@ -21,15 +24,15 @@ public:
 protected:
     void RegisterServer(const char *ip, unsigned int port);
     void WorkFunc();
-    void HandlePackMessage(const Message::PackMessage &msg);
-    void HandleLoginRequest(const Message::PackMessage &msg);
-    void HandleCommand(const Message::PackMessage &msg);
+    void HandlePackMessage(const InboundMessage& inbound);
+    void HandleLoginRequest(const Message::PackMessage &msg, HP_CONNID sourceConnection);
+    void HandleCommand(const Message::PackMessage &msg, HP_CONNID sourceConnection);
     void HandleEventLog(const Message::PackMessage &msg);
     void HandleAccountFund(const Message::PackMessage &msg);
     void HandleAccountPosition(const Message::PackMessage &msg);
     void HandleOrderStatus(const Message::PackMessage &msg);
-    void HandleOrderRequest(const Message::PackMessage &msg);
-    void HandleActionRequest(const Message::PackMessage &msg);
+    void HandleOrderRequest(const Message::PackMessage &msg, HP_CONNID sourceConnection);
+    void HandleActionRequest(const Message::PackMessage &msg, HP_CONNID sourceConnection);
     void HandleRiskReport(const Message::PackMessage &msg);
     void HandleColoStatus(const Message::PackMessage &msg);
     void HandleAppStatus(const Message::PackMessage &msg);
@@ -52,6 +55,11 @@ protected:
 
     bool IsTrading()const;
     void CheckTrading();
+    bool Authorize(HP_CONNID sourceConnection, const std::string& resource,
+                   const std::string& action, const std::string& traceID = "");
+    bool HasMarketSubscription(HP_CONNID connection, const std::string& ticker,
+                               const std::string& exchange) const;
+    void SendAuthorizationError(HP_CONNID connection, const std::string& message) const;
 private:
     HPPackServer* m_HPPackServer;
     Message::PackMessage m_PackMessage;
@@ -87,6 +95,8 @@ private:
     std::unordered_map<std::string, Message::PackMessage> m_LastStockMarketDataMap;// Ticker, StockMarketData
     std::unordered_map<std::string, Message::PackMessage> m_LastSpotMarketDataMap;// Ticker, SpotMarketData
     std::string m_SnapShotPath;
+    std::unique_ptr<AuthzClient> m_AuthzClient;
+    std::unordered_map<HP_CONNID, std::unordered_set<std::string>> m_MarketSubscriptions;
 };
 
 #endif // SERVERENGINE_H

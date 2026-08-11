@@ -1,5 +1,6 @@
 #include "ServerEngine.h"
 #include "YMLConfig.hpp"
+#include <curl/curl.h>
 #include <stdio.h>
 
 void printHelp()
@@ -13,6 +14,11 @@ void printHelp()
 
 int main(int argc, char *argv[])
 {
+    if(curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+    {
+        fprintf(stderr, "failed to initialize libcurl\n");
+        return 1;
+    }
     std::string configPath = "./config.yml";
     int ch;
     bool debug = false;
@@ -52,5 +58,6 @@ int main(int argc, char *argv[])
     ServerEngine engine;
     engine.LoadConfig(configPath.c_str());
     engine.Run();
+    curl_global_cleanup();
     return 0;
 }

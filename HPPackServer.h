@@ -22,11 +22,22 @@ struct Connection
     int ClientType;
     char Colo[16];
     char Account[16];
-    char PassWord[16];
+    char Actor[64];
+    char SessionID[33];
+    bool Authenticated;
     char AppName[32];
     char Plugins[400];
     char Messages[400];
     char UUID[32];
+};
+
+// Preserve the socket identity with the payload.  Authorization decisions must
+// be bound to the authenticated connection, never to Account/Colo values that
+// a client can place in a PackMessage.
+struct InboundMessage
+{
+    HP_CONNID ConnectionID;
+    Message::PackMessage Message;
 };
 
 class HPPackServer
@@ -44,7 +55,7 @@ protected:
     static En_HP_HandleResult __stdcall OnClose(HP_Server pSender, HP_CONNID dwConnID, En_HP_SocketOperation enOperation, int iErrorCode);
     static En_HP_HandleResult __stdcall OnShutdown(HP_Server pSender);
 public:
-    static Utils::LockFreeQueue<Message::PackMessage> m_PackMessageQueue;
+    static Utils::LockFreeQueue<InboundMessage> m_PackMessageQueue;
     typedef phmap::parallel_flat_hash_map<HP_CONNID, Connection, phmap::priv::hash_default_hash<HP_CONNID>,
                                      phmap::priv::hash_default_eq<HP_CONNID>,
                                      std::allocator<std::pair<const HP_CONNID, Connection>>, 8, std::shared_mutex>

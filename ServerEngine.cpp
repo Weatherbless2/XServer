@@ -1,4 +1,8 @@
 #include "ServerEngine.h"
+#include "OrderTrace.hpp"
+#include "SafeString.hpp"
+
+#include <cstdlib>
 
 
 std::unordered_map<std::string, Message::TLoginResponse> ServerEngine::m_UserPermissionMap;
@@ -39,6 +43,22 @@ void ServerEngine::LoadConfig(const char* yml)
         }
         else
         {
+            const char* internalKey = getenv("QF_AUTH_INTERNAL_KEY");
+            if(m_XServerConfig.AuthorizationEnabled)
+            {
+                if(!internalKey || !*internalKey)
+                {
+                    FMTLOG(fmtlog::ERR, "XServer authorization is enabled but QF_AUTH_INTERNAL_KEY is missing");
+                }
+                else
+                {
+                    m_AuthzClient = std::make_unique<AuthzClient>(m_XServerConfig.AuthorizationURL,
+                            internalKey, m_XServerConfig.AuthorizationTimeoutMs);
+                    FMTLOG(fmtlog::INF, "XServer authorization enabled, URL:{} Domain:{} Timeout:{}ms",
+                           m_XServerConfig.AuthorizationURL, m_XServerConfig.AuthorizationDomain,
+                           m_XServerConfig.AuthorizationTimeoutMs);
+                }
+            }
             // Load Permission
             m_UserDBManager->QueryUserPermission(&ServerEngine::sqlite3_callback_UserPermission, errorBuffer);
             // Load AppStatus
@@ -67,6 +87,8 @@ void ServerEngine::Run()
 
 void ServerEngine::WorkFunc()
 {
+    // XServer 是中心路由器：收集各 Colo 的上行数据，按用户权限转发给 XMonitor，
+    // 同时把 GUI 控制命令下发到目标 XWatcher。
     // 发送EventLog
     memset(&m_PackMessage, 0, sizeof(m_PackMessage));
     m_PackMessage.MessageType = Message::EMessageType::EEventLog;
@@ -100,15 +122,17 @@ void ServerEngine::WorkFunc()
     while (true)
     {
         CheckTrading();
-        memset(&m_PackMessage, 0, sizeof(m_PackMessage));
-        while(m_HPPackServer->m_PackMessageQueue.Pop(m_PackMessage))
+        InboundMessage inbound{};
+        while(m_HPPackServer->m_PackMessageQueue.Pop(inbound))
         {
+            m_PackMessage = inbound.Message;
             if(m_XServerConfig.SnapShot)
             {
                 int retCode = Utils::SnapShotHelper<Message::PackMessage>::WriteData(m_SnapShotPath, m_PackMessage);
                 FMTLOG(fmtlog::DBG, "ServerEngine::SnapShotHelper::WriteData result:{}", retCode);
             }
-            HandlePackMessage(m_PackMessage);
+            // 根据 PackMessage 类型进入行情、订单、风控或控制命令的分流处理。
+            HandlePackMessage(inbound);
         }
         // History Data Replay 
         HistoryDataReplay();
@@ -119,16 +143,19 @@ void ServerEngine::WorkFunc()
     }
 }
 
-void ServerEngine::HandlePackMessage(const Message::PackMessage &msg)
+void ServerEngine::HandlePackMessage(const InboundMessage& inbound)
 {
+    const Message::PackMessage& msg = inbound.Message;
     unsigned int type = msg.MessageType;
     switch (type)
     {
     case Message::ELoginRequest:
-        HandleLoginRequest(msg);
+        // XMonitor 登录成功后，连接会携带可见插件和允许订阅的消息类型。
+        HandleLoginRequest(msg, inbound.ConnectionID);
         break;
     case Message::ECommand:
-        HandleCommand(msg);
+        // GUI 命令沿 XServer -> XWatcher 的方向下发。
+        HandleCommand(msg, inbound.ConnectionID);
         break;
     case Message::EEventLog:
         HandleEventLog(msg);
@@ -143,10 +170,11 @@ void ServerEngine::HandlePackMessage(const Message::PackMessage &msg)
         HandleOrderStatus(msg);
         break;
     case Message::EOrderRequest:
-        HandleOrderRequest(msg);
+        // GUI 手工报单不是本地执行；按 Colo 转给对应的 XWatcher。
+        HandleOrderRequest(msg, inbound.ConnectionID);
         break;
     case Message::EActionRequest:
-        HandleActionRequest(msg);
+        HandleActionRequest(msg, inbound.ConnectionID);
         break;
     case Message::ERiskReport:
         HandleRiskReport(msg);
@@ -158,6 +186,7 @@ void ServerEngine::HandlePackMessage(const Message::PackMessage &msg)
         HandleAppStatus(msg);
         break;
     case Message::EFutureMarketData:
+        // 行情、回报等上行数据会在对应处理器中缓存最新值并按订阅权限推送。
         HandleFutureMarketData(msg);
         break;
     case Message::EStockMarketData:
@@ -172,10 +201,67 @@ void ServerEngine::HandlePackMessage(const Message::PackMessage &msg)
     }
 }
 
-void ServerEngine::HandleLoginRequest(const Message::PackMessage &msg)
+void ServerEngine::HandleLoginRequest(const Message::PackMessage &msg, HP_CONNID sourceConnection)
 {
     if(Message::EClientType::EXMONITOR != msg.LoginRequest.ClientType)
         return;
+    auto connection = m_HPPackServer->m_sConnections.find(sourceConnection);
+    if(connection == m_HPPackServer->m_sConnections.end())
+    {
+        FMTLOG(fmtlog::WRN, "ServerEngine::HandleLoginRequest unknown connection:{}", sourceConnection);
+        return;
+    }
+
+    if(m_XServerConfig.AuthorizationEnabled)
+    {
+        Message::PackMessage response{};
+        response.MessageType = Message::EMessageType::ELoginResponse;
+        response.LoginResponse.ClientType = Message::EClientType::EXMONITOR;
+        strncpy(response.LoginResponse.Account, msg.LoginRequest.Account, sizeof(response.LoginResponse.Account));
+        AuthSessionInfo session;
+        const std::string sessionID(msg.LoginRequest.UUID,
+                                    strnlen(msg.LoginRequest.UUID, sizeof(msg.LoginRequest.UUID)));
+        const std::string requestedAccount(msg.LoginRequest.Account,
+                                           strnlen(msg.LoginRequest.Account, sizeof(msg.LoginRequest.Account)));
+        const bool valid = m_AuthzClient && sessionID.size() == 30 &&
+            m_AuthzClient->ValidateSession(sessionID, session) &&
+            session.UserName == requestedAccount;
+        if(!valid)
+        {
+            response.LoginResponse.ErrorID = 0X1001;
+            const std::string error = session.Error.empty() ? "invalid authorization session" : session.Error;
+            strncpy(response.LoginResponse.ErrorMsg, error.c_str(), sizeof(response.LoginResponse.ErrorMsg));
+            m_HPPackServer->SendData(sourceConnection, reinterpret_cast<const unsigned char*>(&response), sizeof(response));
+            FMTLOG(fmtlog::WRN, "ServerEngine::HandleLoginRequest authorization rejected connection:{} account:{}",
+                   sourceConnection, msg.LoginRequest.Account);
+            return;
+        }
+
+        connection->second.Authenticated = true;
+        strncpy(connection->second.Actor, session.Actor.c_str(), sizeof(connection->second.Actor));
+        strncpy(connection->second.SessionID, sessionID.c_str(), sizeof(connection->second.SessionID));
+        strncpy(connection->second.Account, session.UserName.c_str(), sizeof(connection->second.Account));
+        // Existing monitor forwarding is retained, while account/order and market delivery
+        // are constrained below by Casbin decisions and explicit subscriptions.
+        const char* plugins = "Market|OrderManager|EventLog|Monitor|RiskJudge|FutureAnalysis|StockAnalysis";
+        const char* messages = "FutureMarket|StockMarket|SpotMarket|OrderStatus|AccountFund|AccountPosition|EventLog|ColoStatus|AppStatus|RiskReport";
+        strncpy(connection->second.Plugins, plugins, sizeof(connection->second.Plugins));
+        strncpy(connection->second.Messages, messages, sizeof(connection->second.Messages));
+        m_HPPackServer->m_newConnections[sourceConnection] = connection->second;
+        m_MarketSubscriptions[sourceConnection].clear();
+
+        response.LoginResponse.ErrorID = 0;
+        strncpy(response.LoginResponse.Account, session.UserName.c_str(), sizeof(response.LoginResponse.Account));
+        strncpy(response.LoginResponse.Role, "Authenticated", sizeof(response.LoginResponse.Role));
+        strncpy(response.LoginResponse.Plugins, plugins, sizeof(response.LoginResponse.Plugins));
+        strncpy(response.LoginResponse.Messages, messages, sizeof(response.LoginResponse.Messages));
+        strncpy(response.LoginResponse.UpdateTime, Utils::getCurrentTimeUs(), sizeof(response.LoginResponse.UpdateTime));
+        m_HPPackServer->SendData(sourceConnection, reinterpret_cast<const unsigned char*>(&response), sizeof(response));
+        FMTLOG(fmtlog::INF, "ServerEngine::HandleLoginRequest authorization accepted connection:{} actor:{}",
+               sourceConnection, session.Actor);
+        return;
+    }
+
     std::string Account = msg.LoginRequest.Account;
     auto it = m_UserPermissionMap.find(Account);
     if(m_UserPermissionMap.end() != it)
@@ -184,11 +270,15 @@ void ServerEngine::HandleLoginRequest(const Message::PackMessage &msg)
         std::string errorString;
         for (auto it1 = m_HPPackServer->m_sConnections.begin(); it1 != m_HPPackServer->m_sConnections.end(); ++it1)
         {
-            if (Utils::equalWith(Account, it1->second.Account))
+            // A user may have multiple monitor sessions. Route the login
+            // response back to the exact socket identified by its UUID.
+            if(Utils::equalWith(Account, it1->second.Account) &&
+               Utils::equalWith(msg.LoginRequest.UUID, it1->second.UUID))
             {
                 if (Utils::equalWith(msg.LoginRequest.PassWord, it->second.PassWord))
                 {
                     it->second.ErrorID = 0;
+                    errorString.clear();
                     strncpy(it->second.ErrorMsg, "Login Successed.", sizeof(it->second.ErrorMsg));
                 }
                 else
@@ -271,19 +361,51 @@ void ServerEngine::HandleLoginRequest(const Message::PackMessage &msg)
     }
 }
 
-void ServerEngine::HandleCommand(const Message::PackMessage &msg)
+void ServerEngine::HandleCommand(const Message::PackMessage &msg, HP_CONNID sourceConnection)
 {
+    if(Message::ECommandType::EMARKET_SUBSCRIBE == msg.Command.CmdType)
+    {
+        const std::string request(msg.Command.Command);
+        const size_t separator = request.find('|');
+        if(separator == std::string::npos)
+        {
+            SendAuthorizationError(sourceConnection, "invalid market subscription");
+            return;
+        }
+        const std::string ticker = request.substr(0, separator);
+        const std::string exchange = request.substr(separator + 1);
+        const std::string resource = "market/" + exchange + "/instrument/" + ticker;
+        if(!Authorize(sourceConnection, resource, "market:subscribe"))
+        {
+            SendAuthorizationError(sourceConnection, "market subscription is not authorized");
+            return;
+        }
+        m_MarketSubscriptions[sourceConnection].insert(ticker + "." + exchange);
+    }
     // Handle UserPermission
     if(Message::ECommandType::EUPDATE_USERPERMISSION == msg.Command.CmdType)
     {
+        if(m_XServerConfig.AuthorizationEnabled)
+        {
+            SendAuthorizationError(sourceConnection, "legacy user-permission updates are disabled");
+            FMTLOG(fmtlog::WRN, "XServer rejected legacy permission update from connection:{}", sourceConnection);
+            return;
+        }
         // Update UserPermission Table
         UpdateUserPermissionTable(msg);
         FMTLOG(fmtlog::DBG, "ServerEngine::HandleCommand Update UserPermission Table:{}", msg.Command.Command);
     }
     // forward to XWatcher
     else if(Message::ECommandType::EUPDATE_RISK_LIMIT == msg.Command.CmdType ||
-            Message::ECommandType::EUPDATE_RISK_ACCOUNT_LOCKED == msg.Command.CmdType)
+            Message::ECommandType::EUPDATE_RISK_ACCOUNT_LOCKED == msg.Command.CmdType ||
+            Message::ECommandType::EMARKET_SUBSCRIBE == msg.Command.CmdType)
     {
+        if(Message::ECommandType::EMARKET_SUBSCRIBE != msg.Command.CmdType &&
+           !Authorize(sourceConnection, "risk-limit/" + Utils::ToString(msg.Command.Colo), "risk:update"))
+        {
+            SendAuthorizationError(sourceConnection, "risk update is not authorized");
+            return;
+        }
         for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
         {
             std::string Colo = it->second.Colo;
@@ -298,6 +420,11 @@ void ServerEngine::HandleCommand(const Message::PackMessage &msg)
     // forward to XWatcher
     else if(Message::ECommandType::EKILL_APP == msg.Command.CmdType || Message::ECommandType::ESTART_APP == msg.Command.CmdType)
     {
+        if(!Authorize(sourceConnection, "colo/" + Utils::ToString(msg.Command.Colo), "app:manage"))
+        {
+            SendAuthorizationError(sourceConnection, "application management is not authorized");
+            return;
+        }
         for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
         {
             std::string Colo = it->second.Colo;
@@ -314,6 +441,11 @@ void ServerEngine::HandleCommand(const Message::PackMessage &msg)
             || Message::ECommandType::ETRANSFER_FUND_OUT == msg.Command.CmdType
             || Message::ECommandType::EREPAY_MARGIN_DIRECT == msg.Command.CmdType)
     {
+        if(!Authorize(sourceConnection, "account/" + Utils::ToString(msg.Command.Account), "fund:transfer"))
+        {
+            SendAuthorizationError(sourceConnection, "fund operation is not authorized");
+            return;
+        }
         for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
         {
             std::string Colo = it->second.Colo;
@@ -353,7 +485,8 @@ void ServerEngine::HandleAccountFund(const Message::PackMessage &msg)
     for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
     {
         std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos)
+        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos &&
+            Authorize(it->second.dwConnID, "account/" + Account, "account:read"))
         {
             m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleAccountFund Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
@@ -373,7 +506,8 @@ void ServerEngine::HandleAccountPosition(const Message::PackMessage &msg)
     for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
     {
         std::string Messages = it->second.Messages;
-        if(Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos)
+        if(Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos &&
+           Authorize(it->second.dwConnID, "account/" + Account, "account:read"))
         {
             m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleAccountPosition Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
@@ -384,13 +518,19 @@ void ServerEngine::HandleAccountPosition(const Message::PackMessage &msg)
 
 void ServerEngine::HandleOrderStatus(const Message::PackMessage &msg)
 {
-
+    FMTLOG(fmtlog::INF,
+           "TraceID={} Stage=XServerOrderStatus Account={} Ticker={} OrderToken={} OrderRef={} Status={} ErrorID={}",
+           Utils::OrderTraceID(msg.OrderStatus.Account, msg.OrderStatus.OrderToken, msg.OrderStatus.OrderRef),
+           msg.OrderStatus.Account, msg.OrderStatus.Ticker, msg.OrderStatus.OrderToken,
+           msg.OrderStatus.OrderRef, msg.OrderStatus.OrderStatus, msg.OrderStatus.ErrorID);
     m_OrderStatusHistoryQueue.push_back(msg);
+    const std::string Account = msg.OrderStatus.Account;
     // forward to monitor
     for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
     {
         std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos)
+        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos &&
+            Authorize(it->second.dwConnID, "account/" + Account, "order:read"))
         {
             m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleOrderStatus Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
@@ -399,46 +539,129 @@ void ServerEngine::HandleOrderStatus(const Message::PackMessage &msg)
     }
 }
 
-void ServerEngine::HandleOrderRequest(const Message::PackMessage &msg)
+void ServerEngine::HandleOrderRequest(const Message::PackMessage &msg, HP_CONNID sourceConnection)
 {
+    const std::string traceID = Utils::OrderTraceID(msg.OrderRequest.Account, msg.OrderRequest.OrderToken);
+    if(!Authorize(sourceConnection, "account/" + Utils::ToString(msg.OrderRequest.Account), "order:create", traceID))
+    {
+        SendAuthorizationError(sourceConnection, "order submission is not authorized");
+        FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerAuthorize Result=DENY Action=order:create Account={}",
+               traceID, msg.OrderRequest.Account);
+        return;
+    }
     // forward to XWatcher
     for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); it++)
     {
         std::string Colo = it->second.Colo;
         if(Message::EClientType::EXWATCHER == it->second.ClientType && Colo == msg.OrderRequest.Colo)
         {
+            FMTLOG(fmtlog::INF,
+                   "TraceID={} Stage=XServerForward Account={} Ticker={} OrderToken={} Connection={} Colo={}",
+                   Utils::OrderTraceID(msg.OrderRequest.Account, msg.OrderRequest.OrderToken),
+                   msg.OrderRequest.Account, msg.OrderRequest.Ticker, msg.OrderRequest.OrderToken,
+                   it->second.dwConnID, Colo);
             m_HPPackServer->SendData(it->second.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
-            FMTLOG(fmtlog::INF, "ServerEngine::HandleOrderRequest send Order Request to connection:{} Colo:{} Account:{}", 
-                    it->second.dwConnID, Colo, it->second.Account);
         }
         else if(Message::EClientType::EHFTRADER == it->second.ClientType && Colo == msg.OrderRequest.Colo)
         {
+            FMTLOG(fmtlog::INF,
+                   "TraceID={} Stage=XServerForwardHF Account={} Ticker={} OrderToken={} Connection={} Colo={}",
+                   Utils::OrderTraceID(msg.OrderRequest.Account, msg.OrderRequest.OrderToken),
+                   msg.OrderRequest.Account, msg.OrderRequest.Ticker, msg.OrderRequest.OrderToken,
+                   it->second.dwConnID, Colo);
             m_HPPackServer->SendData(it->second.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
-            FMTLOG(fmtlog::INF, "ServerEngine::HandleOrderRequest send Order Request to HFTrader connection:{} Colo:{} Account:{}", 
-                    it->second.dwConnID, Colo, it->second.Account);
         }
     }
 }
 
-void ServerEngine::HandleActionRequest(const Message::PackMessage &msg)
+void ServerEngine::HandleActionRequest(const Message::PackMessage &msg, HP_CONNID sourceConnection)
 {
+    const std::string traceID = Utils::OrderTraceID(msg.ActionRequest.Account, 0, msg.ActionRequest.OrderRef);
+    if(!Authorize(sourceConnection, "account/" + Utils::ToString(msg.ActionRequest.Account), "order:cancel", traceID))
+    {
+        SendAuthorizationError(sourceConnection, "order cancellation is not authorized");
+        FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerAuthorize Result=DENY Action=order:cancel Account={}",
+               traceID, msg.ActionRequest.Account);
+        return;
+    }
     // forward to XWatcher
     for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); it++)
     {
         std::string Colo = it->second.Colo;
-        if(Message::EClientType::EXWATCHER == it->second.ClientType && Colo == msg.OrderRequest.Colo)
+        if(Message::EClientType::EXWATCHER == it->second.ClientType && Colo == msg.ActionRequest.Colo)
         {
+            FMTLOG(fmtlog::INF,
+                   "TraceID={} Stage=XServerCancelForward Account={} OrderRef={} Connection={} Colo={}",
+                   Utils::OrderTraceID(msg.ActionRequest.Account, 0, msg.ActionRequest.OrderRef),
+                   msg.ActionRequest.Account, msg.ActionRequest.OrderRef,
+                   it->second.dwConnID, Colo);
             m_HPPackServer->SendData(it->second.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
-            FMTLOG(fmtlog::INF, "ServerEngine::HandleActionRequest send Action Request to connection:{} Colo:{} Account:{}", 
-                    it->second.dwConnID, Colo, it->second.Account);
         }
-        else if(Message::EClientType::EHFTRADER == it->second.ClientType && Colo == msg.OrderRequest.Colo)
+        else if(Message::EClientType::EHFTRADER == it->second.ClientType && Colo == msg.ActionRequest.Colo)
         {
             m_HPPackServer->SendData(it->second.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
             FMTLOG(fmtlog::INF, "ServerEngine::HandleActionRequest send Action Request to HFTrader connection:{} Colo:{} Account:{}", 
                     it->second.dwConnID, Colo, it->second.Account);
         }
     }
+}
+
+bool ServerEngine::Authorize(HP_CONNID sourceConnection, const std::string& resource,
+                             const std::string& action, const std::string& traceID)
+{
+    if(!m_XServerConfig.AuthorizationEnabled)
+    {
+        return true;
+    }
+    const auto connection = m_HPPackServer->m_sConnections.find(sourceConnection);
+    if(connection == m_HPPackServer->m_sConnections.end())
+    {
+        FMTLOG(fmtlog::WRN, "XServer authorization denied unknown connection:{} action:{} resource:{}",
+               sourceConnection, action, resource);
+        return false;
+    }
+    // Sensitive control messages may only originate from an authenticated
+    // desktop session. Colo services publish data to XServer but never need to
+    // issue these commands, so accepting their self-declared ClientType here
+    // would let an untrusted TCP client bypass Casbin.
+    if(connection->second.ClientType != Message::EClientType::EXMONITOR ||
+       !connection->second.Authenticated || !m_AuthzClient)
+    {
+        FMTLOG(fmtlog::WRN, "XServer authorization denied unauthenticated connection:{} action:{} resource:{}",
+               sourceConnection, action, resource);
+        return false;
+    }
+    std::string error;
+    const bool allowed = m_AuthzClient->Authorize(connection->second.SessionID,
+            m_XServerConfig.AuthorizationDomain, resource, action, traceID, error);
+    FMTLOG(allowed ? fmtlog::INF : fmtlog::WRN,
+           "TraceID={} Stage=XServerAuthorize Result={} Actor={} Action={} Resource={} Error={}",
+           traceID, allowed ? "ALLOW" : "DENY", connection->second.Actor,
+           action, resource, error);
+    return allowed;
+}
+
+bool ServerEngine::HasMarketSubscription(HP_CONNID connection, const std::string& ticker,
+                                         const std::string& exchange) const
+{
+    if(!m_XServerConfig.AuthorizationEnabled)
+    {
+        return true;
+    }
+    const auto subscriptions = m_MarketSubscriptions.find(connection);
+    return subscriptions != m_MarketSubscriptions.end() &&
+        subscriptions->second.find(ticker + "." + exchange) != subscriptions->second.end();
+}
+
+void ServerEngine::SendAuthorizationError(HP_CONNID connection, const std::string& error) const
+{
+    Message::PackMessage message{};
+    message.MessageType = Message::EMessageType::EEventLog;
+    message.EventLog.Level = Message::EEventLogLevel::EERROR;
+    strncpy(message.EventLog.App, "XServer", sizeof(message.EventLog.App));
+    strncpy(message.EventLog.Event, error.c_str(), sizeof(message.EventLog.Event));
+    strncpy(message.EventLog.UpdateTime, Utils::getCurrentTimeUs(), sizeof(message.EventLog.UpdateTime));
+    m_HPPackServer->SendData(connection, reinterpret_cast<const unsigned char*>(&message), sizeof(message));
 }
 
 void ServerEngine::HandleRiskReport(const Message::PackMessage &msg)
@@ -532,11 +755,12 @@ void ServerEngine::HandleFutureMarketData(const Message::PackMessage &msg)
     {
         m_LastFutureMarketDataMap[msg.FutureMarketData.Ticker] = msg;
     }
-    // forward to monitor
+    // 仅转发给订阅 FutureMarket 的 XMonitor 连接，避免所有客户端承受行情流量。
     for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
     {
         std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos)
+        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos &&
+            HasMarketSubscription(it->second.dwConnID, msg.FutureMarketData.Ticker, msg.FutureMarketData.ExchangeID))
         {
             m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleFutureMarketData Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
@@ -563,7 +787,8 @@ void ServerEngine::HandleStockMarketData(const Message::PackMessage &msg)
     for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
     {
         std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos)
+        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos &&
+            HasMarketSubscription(it->second.dwConnID, msg.StockMarketData.Ticker, msg.StockMarketData.ExchangeID))
         {
             m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleStockMarketData Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
@@ -584,7 +809,8 @@ void ServerEngine::HandleSpotMarketData(const Message::PackMessage &msg)
     for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
     {
         std::string Messages = it->second.Messages;
-        if(Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_SPOTMARKET) != std::string::npos)
+        if(Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_SPOTMARKET) != std::string::npos &&
+           HasMarketSubscription(it->second.dwConnID, msg.SpotMarketData.Ticker, msg.SpotMarketData.ExchangeID))
         {
             m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleSpotMarketData Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
@@ -735,16 +961,17 @@ void ServerEngine::HistoryDataReplay()
         long RiskReportCount = 0;
         while (true)
         {
-            static std::vector<Message::PackMessage> bufferQueue;
-            while(m_HPPackServer->m_PackMessageQueue.Pop(m_PackMessage))
+            static std::vector<InboundMessage> bufferQueue;
+            InboundMessage inbound{};
+            while(m_HPPackServer->m_PackMessageQueue.Pop(inbound))
             {
-                if(m_PackMessage.MessageType == Message::EMessageType::ELoginRequest)
+                if(inbound.Message.MessageType == Message::EMessageType::ELoginRequest)
                 {
-                    HandleLoginRequest(m_PackMessage);
+                    HandleLoginRequest(inbound.Message, inbound.ConnectionID);
                 }
                 else
                 {
-                    bufferQueue.push_back(m_PackMessage);
+                    bufferQueue.push_back(inbound);
                 }
             }
             // 非交易时段，可能造成消息乱序
@@ -784,7 +1011,8 @@ void ServerEngine::HistoryDataReplay()
                 for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
                 {
                     std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos)
+                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos &&
+                        Authorize(it2->second.dwConnID, "account/" + Utils::ToString(m_OrderStatusHistoryQueue.at(i).OrderStatus.Account), "order:read"))
                     {
                         m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_OrderStatusHistoryQueue.at(i)),
                                              sizeof(m_OrderStatusHistoryQueue.at(i)));
@@ -805,7 +1033,9 @@ void ServerEngine::HistoryDataReplay()
                 for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
                 {
                     std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos)
+                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos &&
+                        HasMarketSubscription(it2->second.dwConnID, m_FutureMarketDataHistoryQueue.at(i).FutureMarketData.Ticker,
+                                              m_FutureMarketDataHistoryQueue.at(i).FutureMarketData.ExchangeID))
                     {
                         m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_FutureMarketDataHistoryQueue.at(i)),
                                              sizeof(m_FutureMarketDataHistoryQueue.at(i)));
@@ -826,7 +1056,9 @@ void ServerEngine::HistoryDataReplay()
                 for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
                 {
                     std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos)
+                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos &&
+                        HasMarketSubscription(it2->second.dwConnID, m_StockMarketDataHistoryQueue.at(i).StockMarketData.Ticker,
+                                              m_StockMarketDataHistoryQueue.at(i).StockMarketData.ExchangeID))
                     {
                         m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_StockMarketDataHistoryQueue.at(i)),
                                              sizeof(m_StockMarketDataHistoryQueue.at(i)));
@@ -847,7 +1079,9 @@ void ServerEngine::HistoryDataReplay()
                 for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
                 {
                     std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_SPOTMARKET) != std::string::npos)
+                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_SPOTMARKET) != std::string::npos &&
+                        HasMarketSubscription(it2->second.dwConnID, m_SpotMarketDataHistoryQueue.at(i).SpotMarketData.Ticker,
+                                              m_SpotMarketDataHistoryQueue.at(i).SpotMarketData.ExchangeID))
                     {
                         m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_SpotMarketDataHistoryQueue.at(i)),
                                              sizeof(m_SpotMarketDataHistoryQueue.at(i)));
@@ -901,7 +1135,10 @@ void ServerEngine::HistoryDataReplay()
                     {
                         for (auto it2 = m_LastAccountFundMap.begin(); it2 != m_LastAccountFundMap.end(); it2++)
                         {
-                            m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
+                            if(Authorize(it1->second.dwConnID, "account/" + Utils::ToString(it2->second.AccountFund.Account), "account:read"))
+                            {
+                                m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
+                            }
                         }
                     }
                     // Account Position Data Replay
@@ -910,7 +1147,10 @@ void ServerEngine::HistoryDataReplay()
                         
                         for (auto it2 = m_LastAccountPostionMap.begin(); it2 != m_LastAccountPostionMap.end(); it2++)
                         {
-                            m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
+                            if(Authorize(it1->second.dwConnID, "account/" + Utils::ToString(it2->second.AccountPosition.Account), "account:read"))
+                            {
+                                m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
+                            }
                         }
                     }
                     // // ColoStatus Data Replay
@@ -970,7 +1210,8 @@ void ServerEngine::LastHistoryDataReplay()
         for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
         {
             std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos)
+            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos &&
+                Authorize(it2->second.dwConnID, "account/" + Utils::ToString(it1->second.AccountFund.Account), "account:read"))
             {
                 m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
@@ -984,7 +1225,8 @@ void ServerEngine::LastHistoryDataReplay()
         for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
         {
             std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos)
+            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos &&
+                Authorize(it2->second.dwConnID, "account/" + Utils::ToString(it1->second.AccountPosition.Account), "account:read"))
             {
                 m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
@@ -998,7 +1240,11 @@ void ServerEngine::LastHistoryDataReplay()
         {
             for(auto it3 = m_LastFutureMarketDataMap.begin(); it3 != m_LastFutureMarketDataMap.end(); it3++)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&it3->second, sizeof(it3->second));
+                if(HasMarketSubscription(it2->second.dwConnID, it3->second.FutureMarketData.Ticker,
+                                         it3->second.FutureMarketData.ExchangeID))
+                {
+                    m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&it3->second, sizeof(it3->second));
+                }
             }
         }
 
@@ -1006,7 +1252,11 @@ void ServerEngine::LastHistoryDataReplay()
         {
             for(auto it3 = m_LastStockMarketDataMap.begin(); it3 != m_LastStockMarketDataMap.end(); it3++)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&it3->second, sizeof(it3->second));
+                if(HasMarketSubscription(it2->second.dwConnID, it3->second.StockMarketData.Ticker,
+                                         it3->second.StockMarketData.ExchangeID))
+                {
+                    m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&it3->second, sizeof(it3->second));
+                }
             }
         }
     }
@@ -1018,7 +1268,8 @@ void ServerEngine::LastHistoryDataReplay()
         for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
         {
             std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos)
+            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos &&
+                Authorize(it2->second.dwConnID, "account/" + Utils::ToString(it1->OrderStatus.Account), "order:read"))
             {
                 m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(*it1), sizeof(*it1));
             }

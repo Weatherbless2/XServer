@@ -1,9 +1,10 @@
 #include "HPPackServer.h"
+#include "SafeString.hpp"
 
 
 HPPackServer::ConnectionMapT HPPackServer::m_sConnections;
 HPPackServer::ConnectionMapT HPPackServer::m_newConnections;
-Utils::LockFreeQueue<Message::PackMessage> HPPackServer::m_PackMessageQueue(1 << 15);
+Utils::LockFreeQueue<InboundMessage> HPPackServer::m_PackMessageQueue(1 << 15);
 
 HPPackServer::HPPackServer(const char *ip, unsigned int port)
 {
@@ -44,7 +45,8 @@ void HPPackServer::Start()
     else
     {
         FMTLOG(fmtlog::WRN, "HPPackServer::Start listen to {}:{} failed, error code:{} error massage:{}",
-                m_ServerIP, m_ServerPort, ::HP_Client_GetLastError(m_pServer), HP_Client_GetLastErrorDesc(m_pServer));
+                m_ServerIP, m_ServerPort, static_cast<int>(::HP_Client_GetLastError(m_pServer)),
+                HP_Client_GetLastErrorDesc(m_pServer));
     }
 }
 
@@ -60,7 +62,8 @@ void HPPackServer::SendData(HP_CONNID dwConnID, const unsigned char *pBuffer, in
     if(!ret)
     {
         FMTLOG(fmtlog::WRN, "HPPackServer::SendData failed, sys error:{}, error code:{}, error message:{}",
-                SYS_GetLastErrorStr(), HP_Client_GetLastError(m_pServer), HP_Client_GetLastErrorDesc(m_pServer));
+                SYS_GetLastErrorStr(), static_cast<int>(HP_Client_GetLastError(m_pServer)),
+                HP_Client_GetLastErrorDesc(m_pServer));
     }
 }
 
@@ -97,9 +100,18 @@ En_HP_HandleResult __stdcall HPPackServer::OnReceive(HP_Server pSender, HP_CONNI
     int iAddressLen = sizeof(szAddress) / sizeof(TCHAR);
     USHORT usPort;
     ::HP_Server_GetRemoteAddress(pSender, dwConnID, szAddress, &iAddressLen, &usPort);
-    Message::PackMessage message;
-    memcpy(&message, pData, iLength);
-    FMTLOG(fmtlog::DBG, "HPPackServer::OnReceive receive PackMessage, MessageType:{:#X}", message.MessageType);
+    if(iLength != static_cast<int>(sizeof(Message::PackMessage)))
+    {
+        FMTLOG(fmtlog::WRN, "HPPackServer::OnReceive rejected invalid PackMessage size:{} expected:{}",
+                iLength, sizeof(Message::PackMessage));
+        return HR_OK;
+    }
+    InboundMessage inbound{};
+    inbound.ConnectionID = dwConnID;
+    memcpy(&inbound.Message, pData, sizeof(inbound.Message));
+    const Message::PackMessage& message = inbound.Message;
+    FMTLOG(fmtlog::DBG, "HPPackServer::OnReceive receive PackMessage, Connection:{} MessageType:{:#X}",
+           dwConnID, message.MessageType);
     // LoginRequest
     if (Message::EMessageType::ELoginRequest == message.MessageType)
     {
@@ -107,15 +119,17 @@ En_HP_HandleResult __stdcall HPPackServer::OnReceive(HP_Server pSender, HP_CONNI
         if (it != m_sConnections.end())
         {
             it->second.ClientType = message.LoginRequest.ClientType;
-            strncpy(it->second.Colo, message.LoginRequest.Colo, sizeof(it->second.Colo));
-            strncpy(it->second.Account, message.LoginRequest.Account, sizeof(it->second.Account));
-            strncpy(it->second.PassWord, message.LoginRequest.PassWord, sizeof(it->second.PassWord));
-            strncpy(it->second.UUID, message.LoginRequest.UUID, sizeof(it->second.UUID));
-            FMTLOG(fmtlog::INF, "HPPackServer::OnReceive accept an new Client login from {}:{}, Account:{} PassWord:{}",
-                    szAddress, usPort, message.LoginRequest.Account, message.LoginRequest.PassWord);
+            Utils::CopyString(it->second.Colo, message.LoginRequest.Colo);
+            Utils::CopyString(it->second.Account, message.LoginRequest.Account);
+            Utils::CopyString(it->second.UUID, message.LoginRequest.UUID);
+            it->second.Authenticated = false;
+            memset(it->second.Actor, 0, sizeof(it->second.Actor));
+            memset(it->second.SessionID, 0, sizeof(it->second.SessionID));
+            FMTLOG(fmtlog::INF, "HPPackServer::OnReceive accept login from {}:{}, Account:{}",
+                   szAddress, usPort, message.LoginRequest.Account);
         }
     }
-    while(!m_PackMessageQueue.Push(message));
+    while(!m_PackMessageQueue.Push(inbound));
     return HR_OK;
 }
 
