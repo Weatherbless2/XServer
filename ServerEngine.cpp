@@ -144,9 +144,11 @@ void ServerEngine::WorkFunc()
     while (true)
     {
         CheckTrading();
+        bool handledMessage = false;
         InboundMessage inbound{};
         while(m_HPPackServer->m_PackMessageQueue.Pop(inbound))
         {
+            handledMessage = true;
             m_PackMessage = inbound.Message;
             if(m_XServerConfig.SnapShot)
             {
@@ -162,6 +164,12 @@ void ServerEngine::WorkFunc()
         CheckAppStatus();
         // Update AppStatus to SQLite when 15:20:00
         UpdateAppStatusTable();
+        // The network callback owns message ingestion. Yield briefly when it
+        // has no work so an idle XServer does not consume an entire CPU core.
+        if(!handledMessage)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 }
 
