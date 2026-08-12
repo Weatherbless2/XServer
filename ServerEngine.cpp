@@ -319,13 +319,13 @@ void ServerEngine::HandleLoginRequest(const Message::PackMessage &msg, HP_CONNID
                         memset(&message, 0, sizeof(message));
                         message.MessageType = Message::EMessageType::ELoginResponse;
                         it->second.ErrorID = 0X1000;
-                        sprintf(it->second.ErrorMsg, "Login Failed, Invalid PassWord:%s", msg.LoginRequest.PassWord);
+                        sprintf(it->second.ErrorMsg, "Login Failed, Invalid Password");
                         memcpy(&message.LoginResponse, &it->second, sizeof(message.LoginResponse));
                         m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char*)&message, sizeof(message));
                     }
                     {
                         char errorString[256] = {0};
-                        sprintf(errorString, "%s Login Failed, PassWord Invalid:%s", Account.c_str(), msg.LoginRequest.PassWord);
+                        sprintf(errorString, "%s Login Failed, Invalid Password", Account.c_str());
                         Message::PackMessage message;
                         memset(&message, 0, sizeof(message));
                         message.MessageType = Message::EMessageType::EEventLog;
@@ -334,7 +334,7 @@ void ServerEngine::HandleLoginRequest(const Message::PackMessage &msg, HP_CONNID
                         strncpy(message.EventLog.Event, errorString, sizeof(message.EventLog.Event));
                         strncpy(message.EventLog.UpdateTime, Utils::getCurrentTimeUs(), sizeof(message.EventLog.UpdateTime));
                         m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char*)&message, sizeof(message));
-                        FMTLOG(fmtlog::WRN, "{} Login Failed, PassWord Invalid:{}", Account, msg.LoginRequest.PassWord);
+                        FMTLOG(fmtlog::WRN, "{} Login Failed, Invalid Password", Account);
                     }
                     return;
                 }
@@ -1661,9 +1661,20 @@ int ServerEngine::sqlite3_callback_UserPermission(void *data, int argc, char **a
 {
     for(int i = 0; i < argc; i++)
     {
-        FMTLOG(fmtlog::INF, "ServerEngine::sqlite3_callback_UserPermission, {} {} = {}", (char*)data, azColName[i], argv[i]);
         std::string colName = azColName[i];
         std::string value = argv[i];
+        // The local compatibility table still contains a password field. Do
+        // not emit it to files or clients while loading the permission cache.
+        if(colName == "PassWord")
+        {
+            FMTLOG(fmtlog::INF, "ServerEngine::sqlite3_callback_UserPermission, {} {} = [redacted]",
+                   (char*)data, azColName[i]);
+        }
+        else
+        {
+            FMTLOG(fmtlog::INF, "ServerEngine::sqlite3_callback_UserPermission, {} {} = {}",
+                   (char*)data, azColName[i], argv[i]);
+        }
         static std::string UserName;
         static std::string PassWord;
         static std::string Role;
