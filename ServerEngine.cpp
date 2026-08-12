@@ -2,6 +2,7 @@
 #include "OrderTrace.hpp"
 #include "SafeString.hpp"
 
+#include <chrono>
 #include <cstdlib>
 
 
@@ -59,6 +60,23 @@ void ServerEngine::LoadConfig(const char* yml)
                            m_XServerConfig.AuthorizationTimeoutMs);
                 }
             }
+            if(m_XServerConfig.BusinessPolicyEnabled)
+            {
+                if(!internalKey || !*internalKey)
+                {
+                    FMTLOG(fmtlog::ERR, "XServer business policy is enabled but QF_AUTH_INTERNAL_KEY is missing");
+                }
+                else
+                {
+                    m_RuntimePolicyClient = std::make_unique<RuntimePolicyClient>(
+                        m_XServerConfig.BusinessPolicyURL, internalKey, m_XServerConfig.BusinessPolicyTimeoutMs);
+                    if(!ReloadPublishedPolicy())
+                    {
+                        FMTLOG(fmtlog::ERR,
+                               "XServer business policy initial load failed; published configuration admission is fail-closed");
+                    }
+                }
+            }
             // Load Permission
             m_UserDBManager->QueryUserPermission(&ServerEngine::sqlite3_callback_UserPermission, errorBuffer);
             // Load AppStatus
@@ -81,6 +99,10 @@ void ServerEngine::Run()
 {
     RegisterServer(m_XServerConfig.ServerIP.c_str(), m_XServerConfig.Port);
     sleep(1);
+    if(m_XServerConfig.BusinessPolicyEnabled && m_RuntimePolicyClient)
+    {
+        m_RuntimePolicyRefreshThread = new std::thread(&ServerEngine::RunPublishedPolicyRefresh, this);
+    }
     m_WorkThread = new std::thread(&ServerEngine::WorkFunc, this);
     m_WorkThread->join();
 }
@@ -380,6 +402,14 @@ void ServerEngine::HandleCommand(const Message::PackMessage &msg, HP_CONNID sour
             SendAuthorizationError(sourceConnection, "market subscription is not authorized");
             return;
         }
+        std::string policyError;
+        if(!AuthorizePublishedPolicyForSubscription(ticker, exchange, policyError))
+        {
+            SendAuthorizationError(sourceConnection, policyError);
+            FMTLOG(fmtlog::WRN, "XServer published policy rejected market subscription ticker:{} exchange:{} error:{}",
+                   ticker, exchange, policyError);
+            return;
+        }
         m_MarketSubscriptions[sourceConnection].insert(ticker + "." + exchange);
     }
     // Handle UserPermission
@@ -524,6 +554,7 @@ void ServerEngine::HandleOrderStatus(const Message::PackMessage &msg)
            msg.OrderStatus.Account, msg.OrderStatus.Ticker, msg.OrderStatus.OrderToken,
            msg.OrderStatus.OrderRef, msg.OrderStatus.OrderStatus, msg.OrderStatus.ErrorID);
     m_OrderStatusHistoryQueue.push_back(msg);
+    UpdateOrderReference(msg.OrderStatus);
     const std::string Account = msg.OrderStatus.Account;
     // forward to monitor
     for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
@@ -547,6 +578,14 @@ void ServerEngine::HandleOrderRequest(const Message::PackMessage &msg, HP_CONNID
         SendAuthorizationError(sourceConnection, "order submission is not authorized");
         FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerAuthorize Result=DENY Action=order:create Account={}",
                traceID, msg.OrderRequest.Account);
+        return;
+    }
+    std::string policyError;
+    if(!AuthorizePublishedPolicyForOrder(msg.OrderRequest, policyError))
+    {
+        SendAuthorizationError(sourceConnection, policyError);
+        FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerPublishedPolicy Result=DENY Account={} Ticker={} Error={}",
+               traceID, msg.OrderRequest.Account, msg.OrderRequest.Ticker, policyError);
         return;
     }
     // forward to XWatcher
@@ -582,6 +621,14 @@ void ServerEngine::HandleActionRequest(const Message::PackMessage &msg, HP_CONNI
         SendAuthorizationError(sourceConnection, "order cancellation is not authorized");
         FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerAuthorize Result=DENY Action=order:cancel Account={}",
                traceID, msg.ActionRequest.Account);
+        return;
+    }
+    std::string policyError;
+    if(!AuthorizePublishedPolicyForCancel(msg.ActionRequest, policyError))
+    {
+        SendAuthorizationError(sourceConnection, policyError);
+        FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerPublishedPolicy Result=DENY Action=order:cancel Account={} Error={}",
+               traceID, msg.ActionRequest.Account, policyError);
         return;
     }
     // forward to XWatcher
@@ -651,6 +698,137 @@ bool ServerEngine::HasMarketSubscription(HP_CONNID connection, const std::string
     const auto subscriptions = m_MarketSubscriptions.find(connection);
     return subscriptions != m_MarketSubscriptions.end() &&
         subscriptions->second.find(ticker + "." + exchange) != subscriptions->second.end();
+}
+
+bool ServerEngine::AuthorizePublishedPolicyForSubscription(const std::string& ticker, const std::string& exchange,
+                                                           std::string& error) const
+{
+    if(!m_XServerConfig.BusinessPolicyEnabled)
+    {
+        return true;
+    }
+    std::shared_lock<std::shared_mutex> lock(m_RuntimePolicyMutex);
+    if(!m_RuntimePolicy)
+    {
+        error = "published business configuration is unavailable";
+        return false;
+    }
+    return m_RuntimePolicy->CanSubscribe(ticker, exchange, error);
+}
+
+bool ServerEngine::AuthorizePublishedPolicyForOrder(const Message::TOrderRequest& request,
+                                                    std::string& error) const
+{
+    if(!m_XServerConfig.BusinessPolicyEnabled)
+    {
+        return true;
+    }
+    std::shared_lock<std::shared_mutex> lock(m_RuntimePolicyMutex);
+    if(!m_RuntimePolicy)
+    {
+        error = "published business configuration is unavailable";
+        return false;
+    }
+    return m_RuntimePolicy->CanOrder(request.Account, request.Product, request.Ticker, request.ExchangeID,
+                                     request.Direction, request.Price, request.Volume, error);
+}
+
+bool ServerEngine::AuthorizePublishedPolicyForCancel(const Message::TActionRequest& request,
+                                                     std::string& error) const
+{
+    if(!m_XServerConfig.BusinessPolicyEnabled)
+    {
+        return true;
+    }
+    std::shared_lock<std::shared_mutex> lock(m_RuntimePolicyMutex);
+    if(!m_RuntimePolicy)
+    {
+        error = "published business configuration is unavailable";
+        return false;
+    }
+    const auto reference = m_OrderReferences.find(OrderReferenceKey(request.Account, request.OrderRef));
+    if(reference == m_OrderReferences.end())
+    {
+        error = "order reference is unknown or no longer cancellable";
+        return false;
+    }
+    return m_RuntimePolicy->CanCancel(request.Account, reference->second.Product,
+                                      reference->second.Ticker, reference->second.Exchange, error);
+}
+
+void ServerEngine::UpdateOrderReference(const Message::TOrderStatus& status)
+{
+    if(status.OrderRef[0] == '\0')
+    {
+        return;
+    }
+    const std::string key = OrderReferenceKey(status.Account, status.OrderRef);
+    if(IsTerminalOrderStatus(status.OrderStatus))
+    {
+        m_OrderReferences.erase(key);
+        return;
+    }
+    m_OrderReferences[key] = {status.Product, status.Ticker, status.ExchangeID};
+}
+
+bool ServerEngine::IsTerminalOrderStatus(uint8_t status)
+{
+    return status == Message::EOrderStatusType::EALLTRADED ||
+           status == Message::EOrderStatusType::ECANCELLED ||
+           status == Message::EOrderStatusType::EPARTTRADED_CANCELLED ||
+           status == Message::EOrderStatusType::EBROKER_ERROR ||
+           status == Message::EOrderStatusType::EEXCHANGE_ERROR ||
+           status == Message::EOrderStatusType::EACTION_ERROR ||
+           status == Message::EOrderStatusType::ERISK_ACTION_REJECTED;
+}
+
+std::string ServerEngine::OrderReferenceKey(const char* account, const char* orderRef)
+{
+    return std::string(account) + ":" + orderRef;
+}
+
+bool ServerEngine::ReloadPublishedPolicy()
+{
+    if(!m_RuntimePolicyClient)
+    {
+        return false;
+    }
+    RuntimePolicy next;
+    std::string error;
+    if(!m_RuntimePolicyClient->Fetch(next, error))
+    {
+        ++m_RuntimePolicyReloadFailures;
+        // A transient control-plane outage must never clear the last accepted
+        // policy. Log it explicitly so operations can distinguish a retained
+        // policy from a process that stopped refreshing altogether.
+        FMTLOG(fmtlog::WRN, "XServer published business policy reload failed, retaining current version, failures:{} error:{}",
+               m_RuntimePolicyReloadFailures, error);
+        return false;
+    }
+    m_RuntimePolicyReloadFailures = 0;
+    const int nextVersion = next.Version();
+    {
+        std::unique_lock<std::shared_mutex> lock(m_RuntimePolicyMutex);
+        if(m_RuntimePolicy && m_RuntimePolicy->Version() == nextVersion)
+        {
+            return true;
+        }
+        m_RuntimePolicy = std::make_shared<RuntimePolicy>(std::move(next));
+    }
+    FMTLOG(fmtlog::INF, "XServer activated published business policy version:{}", nextVersion);
+    return true;
+}
+
+void ServerEngine::RunPublishedPolicyRefresh()
+{
+    const auto interval = std::chrono::seconds(m_XServerConfig.BusinessPolicyRefreshSeconds);
+    FMTLOG(fmtlog::INF, "XServer published business policy refresh started, interval:{}s",
+           m_XServerConfig.BusinessPolicyRefreshSeconds);
+    while(true)
+    {
+        std::this_thread::sleep_for(interval);
+        ReloadPublishedPolicy();
+    }
 }
 
 void ServerEngine::SendAuthorizationError(HP_CONNID connection, const std::string& error) const
@@ -857,6 +1035,7 @@ void ServerEngine::HandleSnapShotMessage(const Message::PackMessage &msg)
     break;
     case Message::EMessageType::EOrderStatus:
         m_OrderStatusHistoryQueue.push_back(msg);
+        UpdateOrderReference(msg.OrderStatus);
         break;
     case Message::EMessageType::ERiskReport:
     {

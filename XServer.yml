@@ -8,3 +8,8 @@ XServerConfig:
   UserDBPath: /home/xtrader/Test/XServer/Config/XServer.db
   AppCheckTime: 09:20:00.000
   AppStatusStoreTime: 15:20:00.000
+  BusinessPolicy:
+    Enabled: false
+    ServiceURL: http://127.0.0.1:19080
+    TimeoutMs: 1000
+    RefreshSeconds: 60

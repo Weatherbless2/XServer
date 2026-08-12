@@ -4,12 +4,14 @@
 #include <list>
 #include <vector>
 #include <mutex>
+#include <shared_mutex>
 #include <stdlib.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
 #include "AuthzClient.hpp"
+#include "RuntimePolicy.hpp"
 #include "HPPackServer.h"
 #include "YMLConfig.hpp"
 #include "UserDBManager.hpp"
@@ -59,6 +61,17 @@ protected:
                    const std::string& action, const std::string& traceID = "");
     bool HasMarketSubscription(HP_CONNID connection, const std::string& ticker,
                                const std::string& exchange) const;
+    bool AuthorizePublishedPolicyForSubscription(const std::string& ticker, const std::string& exchange,
+                                                 std::string& error) const;
+    bool AuthorizePublishedPolicyForOrder(const Message::TOrderRequest& request,
+                                          std::string& error) const;
+    bool AuthorizePublishedPolicyForCancel(const Message::TActionRequest& request,
+                                           std::string& error) const;
+    void UpdateOrderReference(const Message::TOrderStatus& status);
+    static bool IsTerminalOrderStatus(uint8_t status);
+    static std::string OrderReferenceKey(const char* account, const char* orderRef);
+    bool ReloadPublishedPolicy();
+    void RunPublishedPolicyRefresh();
     void SendAuthorizationError(HP_CONNID connection, const std::string& message) const;
 private:
     HPPackServer* m_HPPackServer;
@@ -96,7 +109,21 @@ private:
     std::unordered_map<std::string, Message::PackMessage> m_LastSpotMarketDataMap;// Ticker, SpotMarketData
     std::string m_SnapShotPath;
     std::unique_ptr<AuthzClient> m_AuthzClient;
+    std::unique_ptr<RuntimePolicyClient> m_RuntimePolicyClient;
+    std::shared_ptr<const RuntimePolicy> m_RuntimePolicy;
+    mutable std::shared_mutex m_RuntimePolicyMutex;
+    std::thread* m_RuntimePolicyRefreshThread = nullptr;
+    unsigned int m_RuntimePolicyReloadFailures = 0;
     std::unordered_map<HP_CONNID, std::unordered_set<std::string>> m_MarketSubscriptions;
+    struct OrderReferenceContext
+    {
+        std::string Product;
+        std::string Ticker;
+        std::string Exchange;
+    };
+    // TActionRequest carries only Account and OrderRef. This context is built
+    // from exchange order reports so cancellation can enforce security rules.
+    std::unordered_map<std::string, OrderReferenceContext> m_OrderReferences;
 };
 
 #endif // SERVERENGINE_H
