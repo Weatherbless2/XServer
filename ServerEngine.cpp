@@ -5,6 +5,16 @@
 #include <chrono>
 #include <cstdlib>
 
+namespace
+{
+// These errors originate at XServer before an order reaches the risk engine or
+// counter. Keeping them in a separate range makes operational diagnosis clear.
+constexpr int kOrderRejectedUnauthorized = -1001;
+constexpr int kOrderRejectedOutsideTradingHours = -1002;
+constexpr int kOrderRejectedByPublishedPolicy = -1003;
+constexpr int kCancelRejectedUnauthorized = -1101;
+constexpr int kCancelRejectedByPublishedPolicy = -1102;
+}
 
 std::unordered_map<std::string, Message::TLoginResponse> ServerEngine::m_UserPermissionMap;
 std::unordered_map<std::string, Message::TAppStatus> ServerEngine::m_AppStatusMap;
@@ -584,14 +594,27 @@ void ServerEngine::HandleOrderRequest(const Message::PackMessage &msg, HP_CONNID
     if(!Authorize(sourceConnection, "account/" + Utils::ToString(msg.OrderRequest.Account), "order:create", traceID))
     {
         SendAuthorizationError(sourceConnection, "order submission is not authorized");
+        SendOrderRejected(sourceConnection, msg.OrderRequest, kOrderRejectedUnauthorized,
+                          "order submission is not authorized");
         FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerAuthorize Result=DENY Action=order:create Account={}",
                traceID, msg.OrderRequest.Account);
+        return;
+    }
+    if(!IsTrading())
+    {
+        SendOrderRejected(sourceConnection, msg.OrderRequest, kOrderRejectedOutsideTradingHours,
+                          "order submission is outside configured trading hours");
+        FMTLOG(fmtlog::WRN,
+               "TraceID={} Stage=XServerTradingHours Result=DENY Account={} Ticker={} OpenTime={} CloseTime={}",
+               traceID, msg.OrderRequest.Account, msg.OrderRequest.Ticker,
+               m_XServerConfig.OpenTime, m_XServerConfig.CloseTime);
         return;
     }
     std::string policyError;
     if(!AuthorizePublishedPolicyForOrder(msg.OrderRequest, policyError))
     {
         SendAuthorizationError(sourceConnection, policyError);
+        SendOrderRejected(sourceConnection, msg.OrderRequest, kOrderRejectedByPublishedPolicy, policyError);
         FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerPublishedPolicy Result=DENY Account={} Ticker={} Error={}",
                traceID, msg.OrderRequest.Account, msg.OrderRequest.Ticker, policyError);
         return;
@@ -627,6 +650,8 @@ void ServerEngine::HandleActionRequest(const Message::PackMessage &msg, HP_CONNI
     if(!Authorize(sourceConnection, "account/" + Utils::ToString(msg.ActionRequest.Account), "order:cancel", traceID))
     {
         SendAuthorizationError(sourceConnection, "order cancellation is not authorized");
+        SendCancelRejected(sourceConnection, msg.ActionRequest, kCancelRejectedUnauthorized,
+                           "order cancellation is not authorized");
         FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerAuthorize Result=DENY Action=order:cancel Account={}",
                traceID, msg.ActionRequest.Account);
         return;
@@ -635,6 +660,7 @@ void ServerEngine::HandleActionRequest(const Message::PackMessage &msg, HP_CONNI
     if(!AuthorizePublishedPolicyForCancel(msg.ActionRequest, policyError))
     {
         SendAuthorizationError(sourceConnection, policyError);
+        SendCancelRejected(sourceConnection, msg.ActionRequest, kCancelRejectedByPublishedPolicy, policyError);
         FMTLOG(fmtlog::WRN, "TraceID={} Stage=XServerPublishedPolicy Result=DENY Action=order:cancel Account={} Error={}",
                traceID, msg.ActionRequest.Account, policyError);
         return;
@@ -776,7 +802,17 @@ void ServerEngine::UpdateOrderReference(const Message::TOrderStatus& status)
         m_OrderReferences.erase(key);
         return;
     }
-    m_OrderReferences[key] = {status.Product, status.Ticker, status.ExchangeID};
+    m_OrderReferences[key] = {
+        status.Product,
+        status.Ticker,
+        status.ExchangeID,
+        status.OrderToken,
+        status.OrderType,
+        status.OrderSide,
+        status.SendPrice,
+        status.SendVolume,
+        status.TotalTradedVolume,
+    };
 }
 
 bool ServerEngine::IsTerminalOrderStatus(uint8_t status)
@@ -785,9 +821,7 @@ bool ServerEngine::IsTerminalOrderStatus(uint8_t status)
            status == Message::EOrderStatusType::ECANCELLED ||
            status == Message::EOrderStatusType::EPARTTRADED_CANCELLED ||
            status == Message::EOrderStatusType::EBROKER_ERROR ||
-           status == Message::EOrderStatusType::EEXCHANGE_ERROR ||
-           status == Message::EOrderStatusType::EACTION_ERROR ||
-           status == Message::EOrderStatusType::ERISK_ACTION_REJECTED;
+           status == Message::EOrderStatusType::EEXCHANGE_ERROR;
 }
 
 std::string ServerEngine::OrderReferenceKey(const char* account, const char* orderRef)
@@ -847,6 +881,75 @@ void ServerEngine::SendAuthorizationError(HP_CONNID connection, const std::strin
     strncpy(message.EventLog.App, "XServer", sizeof(message.EventLog.App));
     strncpy(message.EventLog.Event, error.c_str(), sizeof(message.EventLog.Event));
     strncpy(message.EventLog.UpdateTime, Utils::getCurrentTimeUs(), sizeof(message.EventLog.UpdateTime));
+    m_HPPackServer->SendData(connection, reinterpret_cast<const unsigned char*>(&message), sizeof(message));
+}
+
+void ServerEngine::SendOrderRejected(HP_CONNID connection, const Message::TOrderRequest& request,
+                                     int errorID, const std::string& error) const
+{
+    // A policy or session rejection happens before XTrader can create an ATP
+    // order reference. Return the original client token so vn.py can replace
+    // its optimistic "submitting" row with a terminal rejected row.
+    Message::PackMessage message{};
+    message.MessageType = Message::EMessageType::EOrderStatus;
+    auto& status = message.OrderStatus;
+    status.BusinessType = request.BusinessType;
+    strncpy(status.Colo, request.Colo, sizeof(status.Colo));
+    strncpy(status.Broker, request.Broker, sizeof(status.Broker));
+    strncpy(status.Product, request.Product, sizeof(status.Product));
+    strncpy(status.Account, request.Account, sizeof(status.Account));
+    strncpy(status.Ticker, request.Ticker, sizeof(status.Ticker));
+    strncpy(status.ExchangeID, request.ExchangeID, sizeof(status.ExchangeID));
+    strncpy(status.RiskID, request.RiskID, sizeof(status.RiskID));
+    strncpy(status.Trader, request.Trader, sizeof(status.Trader));
+    strncpy(status.RecvMarketTime, request.RecvMarketTime, sizeof(status.RecvMarketTime));
+    strncpy(status.SendTime, request.SendTime, sizeof(status.SendTime));
+    status.OrderToken = request.OrderToken;
+    status.EngineID = request.EngineID;
+    status.UserReserved1 = request.UserReserved1;
+    status.UserReserved2 = request.UserReserved2;
+    status.OrderType = request.OrderType;
+    status.OrderSide = request.Direction == Message::EOrderDirection::EBUY ?
+        Message::EOrderSide::EOPEN_LONG : Message::EOrderSide::ECLOSE_LONG;
+    status.OrderStatus = Message::EOrderStatusType::EBROKER_ERROR;
+    status.SendPrice = request.Price;
+    status.SendVolume = request.Volume;
+    status.ErrorID = errorID;
+    strncpy(status.ErrorMsg, error.c_str(), sizeof(status.ErrorMsg));
+    strncpy(status.UpdateTime, Utils::getCurrentTimeUs(), sizeof(status.UpdateTime));
+    m_HPPackServer->SendData(connection, reinterpret_cast<const unsigned char*>(&message), sizeof(message));
+}
+
+void ServerEngine::SendCancelRejected(HP_CONNID connection, const Message::TActionRequest& request,
+                                      int errorID, const std::string& error) const
+{
+    const auto reference = m_OrderReferences.find(OrderReferenceKey(request.Account, request.OrderRef));
+    if(reference == m_OrderReferences.end())
+    {
+        return;
+    }
+    // This is an active-order snapshot, not a terminal cancellation result.
+    // vn.py can keep the order visible and allow a later retry.
+    Message::PackMessage message{};
+    message.MessageType = Message::EMessageType::EOrderStatus;
+    auto& status = message.OrderStatus;
+    status.BusinessType = request.BusinessType;
+    strncpy(status.Colo, request.Colo, sizeof(status.Colo));
+    strncpy(status.Account, request.Account, sizeof(status.Account));
+    strncpy(status.Product, reference->second.Product.c_str(), sizeof(status.Product));
+    strncpy(status.Ticker, reference->second.Ticker.c_str(), sizeof(status.Ticker));
+    strncpy(status.ExchangeID, reference->second.Exchange.c_str(), sizeof(status.ExchangeID));
+    strncpy(status.OrderRef, request.OrderRef, sizeof(status.OrderRef));
+    status.OrderToken = reference->second.OrderToken;
+    status.OrderType = reference->second.OrderType;
+    status.OrderSide = reference->second.OrderSide;
+    status.OrderStatus = Message::EOrderStatusType::EEXCHANGE_ACK;
+    status.SendPrice = reference->second.SendPrice;
+    status.SendVolume = reference->second.SendVolume;
+    status.TotalTradedVolume = reference->second.TotalTradedVolume;
+    status.ErrorID = errorID;
+    strncpy(status.ErrorMsg, error.c_str(), sizeof(status.ErrorMsg));
+    strncpy(status.UpdateTime, Utils::getCurrentTimeUs(), sizeof(status.UpdateTime));
     m_HPPackServer->SendData(connection, reinterpret_cast<const unsigned char*>(&message), sizeof(message));
 }
 

@@ -73,6 +73,10 @@ protected:
     bool ReloadPublishedPolicy();
     void RunPublishedPolicyRefresh();
     void SendAuthorizationError(HP_CONNID connection, const std::string& message) const;
+    void SendOrderRejected(HP_CONNID connection, const Message::TOrderRequest& request,
+                           int errorID, const std::string& message) const;
+    void SendCancelRejected(HP_CONNID connection, const Message::TActionRequest& request,
+                            int errorID, const std::string& message) const;
 private:
     HPPackServer* m_HPPackServer;
     Message::PackMessage m_PackMessage;
@@ -120,6 +124,12 @@ private:
         std::string Product;
         std::string Ticker;
         std::string Exchange;
+        int OrderToken = 0;
+        uint8_t OrderType = Message::EOrderType::ELIMIT;
+        uint8_t OrderSide = Message::EOrderSide::EOPEN_LONG;
+        double SendPrice = 0;
+        unsigned int SendVolume = 0;
+        unsigned int TotalTradedVolume = 0;
     };
     // TActionRequest carries only Account and OrderRef. This context is built
     // from exchange order reports so cancellation can enforce security rules.
